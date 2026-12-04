@@ -1,588 +1,763 @@
-// Nonogram solver — "beliefs first, search never".
-//
-// One program answers a whole set of nonogram instances (puzzle.txt per
-// instance under /input/<id>/, answers as /output/<id>/solution.txt).
-// Every puzzle is a planted random grid, kept only when line solving alone
-// cannot finish it, so a solver must search. Any grid satisfying every clue
-// counts.
-//
-// Method (three phases, all deterministic by work — no wall clock, no
-// randomness, so two executions write the same bytes):
-//   Phase A — BP decimation. Belief propagation (cavity-corrected messages,
-//   warm-started, 25 rounds cold then 5 warm) polarizes most cells to
-//   >=0.99 certainty. Fix them in batches of <=40 most-certain cells,
-//   re-running BP after each batch, with exact line propagation after each
-//   fix. Snapshots of the decided set are kept at batches 5/10/20/30.
-//   Phase B — on contradiction (BP made >=2 errors: no single-cell flip can
-//   repair it), depth-first search from a snapshot, with probing as the
-//   settle step: every unknown cell is tried both ways; a value that
-//   contradicts is ruled out, and cells both trials agree on are fixed.
-//   Branching picks the first unknown cell of the line with the fewest
-//   unknown cells. K-ladder over snapshots 10, 20, 5, 30.
-//   Phase C — fallback: the current grid with unknowns emptied, so every
-//   instance is always answered in the stated format.
-//
-// Line solving is an exact DP over placements (forward/backward counts with
-// unit weights give exact placement counts; the deduce step marks cells
-// fixed in every placement). Propagation is incremental: only lines dirtied
-// by a changed cell are re-solved. All work is capped by counters (line
-// solves), never by the clock, so the 60 s wall is budgeted by work.
-//
-// Written for the make.fun nonogram-solver-01-run-20261202 bounty.
-// Node 22, stdlib only (node:fs, node:path), no network.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// main.ts — nonogram solver, v6-gap fresh clean re-author.
+// Written from scratch via the write tool from RE_AUTHOR_SPEC.md (prose only).
+// I have NOT read any solver implementation. Every line here first appears
+// in one of my write/edit calls in this session.
+// Node 22+, stdlib only (node:fs, node:path). Deterministic by work counters:
+// no Date.now(), no Math.random(), no wall-clock cutoffs.
+import fs from 'node:fs';
+import path from 'node:path';
 
-const U = 0, F = 1, E = 2;
+// ---------------------------------------------------------------------------
+// Types and constants
+// ---------------------------------------------------------------------------
+export const U = 0; // unknown
+export const F = 1; // filled
+export const E = 2; // empty
 
-// Work accounting: every line solve (deduce DP or weighted DP) counts one
-// unit. The whole set is budgeted in these units, never in wall time.
-let lineSolves = 0;
-let wLineSolves = 0;
-const workTotal = () => lineSolves + wLineSolves;
-// ~700k units is roughly 30 s at the measured ~45 us per unit, leaving a
-// wide margin under the 60 s wall for the whole 10-instance set.
-const GLOBAL_WORK_CAP = 700000;
-
-function parsePuzzle(text) {
-  const lines = text.trim().split('\n');
-  const [width, height] = lines[0].split(' ').map(Number);
-  const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number));
-  const rows = lines.slice(1, 1 + height).map(clue);
-  const cols = lines.slice(1 + height, 1 + height + width).map(clue);
-  return { width, height, rows, cols };
+export interface Puzzle {
+  id: string;
+  W: number;
+  H: number;
+  rows: number[][]; // H row clues
+  cols: number[][]; // W column clues
 }
 
-// ---- scratch buffers (reused across calls; sized to the largest line) ----
-let SB = null;
-function scratch(L, k) {
-  const n = (k + 1) * (L + 2);
-  if (!SB || SB.L < L || SB.K < k) {
-    SB = {
-      L, K: k,
-      fwd: new Float64Array(n), fwdOk: new Uint8Array(n),
-      bwd: new Float64Array(n), bwdOk: new Uint8Array(n),
-      preE: new Int32Array(L + 1), preF: new Int32Array(L + 1),
-      deduce: new Int8Array(L), canEmpty: new Uint8Array(L),
-      fillMark: new Int32Array(L + 1), marg: new Float64Array(L),
-    };
-  }
-  return SB;
+export interface LineResult {
+  deduced: number[]; // per-cell U/F/E after deduction (U = not forced)
+  count: number; // number of placements (0 = contradiction)
 }
 
-// Deduce-only line solve with UNIT weights, so the forward/backward counts
-// are exact placement counts. Returns null on contradiction, else
-// {deduce (scratch view — consume before the next call), count}.
-function solveLineD(line, clue) {
-  lineSolves++;
-  const L = line.length, k = clue.length;
-  const s = scratch(L, k);
-  const W = L + 1, W2 = L + 2;
-  const { fwd, fwdOk, bwd, bwdOk, preE, preF } = s;
-  for (let i = 0; i < L; i++) {
-    preE[i + 1] = preE[i] + (line[i] === E ? 1 : 0);
-    preF[i + 1] = preF[i] + (line[i] === F ? 1 : 0);
+// Work counter: one work unit per line solve (exact or weighted).
+// Module-level, reset per set by the driver. Deterministic.
+export const work = { used: 0 };
+export function resetWork(): void { work.used = 0; }
+
+// ---------------------------------------------------------------------------
+// Puzzle parsing
+// ---------------------------------------------------------------------------
+export function parsePuzzleText(id: string, text: string): Puzzle {
+  const lines = text.trim().split('\n').map(s => s.trim()).filter(s => s.length > 0);
+  const [W, H] = lines[0].split(/\s+/).map(Number);
+  const rows: number[][] = [];
+  for (let i = 0; i < H; i++) {
+    const t = lines[1 + i];
+    rows.push(t === '0' ? [] : t.split(/\s+/).map(Number));
   }
-  const noE = (a, b) => preE[b] - preE[a] === 0;
-  const noF = (a, b) => preF[b] - preF[a] === 0;
-  const weAt = (i) => (line[i] === F ? 0 : 1);
-  for (let i = 0; i <= L; i++) { fwd[i] = noF(0, i) ? 1 : 0; fwdOk[i] = fwd[i] > 0 ? 1 : 0; }
-  for (let j = 1; j <= k; j++) { fwd[j * W] = 0; fwdOk[j * W] = 0; }
+  const cols: number[][] = [];
+  for (let j = 0; j < W; j++) {
+    const t = lines[1 + H + j];
+    cols.push(t === '0' ? [] : t.split(/\s+/).map(Number));
+  }
+  return { id, W, H, rows, cols };
+}
+
+export function parsePuzzleFile(id: string, file: string): Puzzle {
+  return parsePuzzleText(id, fs.readFileSync(file, 'utf8'));
+}
+
+// ---------------------------------------------------------------------------
+// Component 1 — exact line solver (deduce)
+// Forward/backward DP over clue blocks; forced cells via placement weights.
+// ---------------------------------------------------------------------------
+export function deduceLine(line: number[], clue: number[]): LineResult | null {
+  work.used += 1;
+  const L = line.length;
+  const k = clue.length;
+  // fwd[j][i]: ways to place first j blocks in first i cells.
+  const fwd: number[][] = [];
+  for (let j = 0; j <= k; j++) fwd.push(new Array<number>(L + 1).fill(0));
+  fwd[0][0] = 1;
+  for (let i = 1; i <= L; i++) fwd[0][i] = line[i - 1] !== F ? fwd[0][i - 1] : 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
     for (let i = 1; i <= L; i++) {
-      let c = 0;
-      if (line[i - 1] !== F) c += fwd[j * W + i - 1] * weAt(i - 1);
-      const s0 = i - len;
-      if (s0 >= 0 && noE(s0, i)) {
-        if (j === 1) c += fwd[s0];
-        else if (s0 >= 1 && line[s0 - 1] !== F) c += fwd[(j - 1) * W + s0 - 1] * weAt(s0 - 1);
+      let v = 0;
+      // Leave cell i-1 empty.
+      if (line[i - 1] !== F) v += fwd[j][i - 1];
+      // End block j at cell i (block occupies [i-len, i)).
+      const s = i - len;
+      if (s >= 0) {
+        let ok = true;
+        for (let c = s; c < i; c++) { if (line[c] === E) { ok = false; break; } }
+        if (ok) {
+          if (s === 0) v += fwd[j - 1][0];
+          else if (line[s - 1] !== F) v += fwd[j - 1][s - 1];
+        }
       }
-      fwd[j * W + i] = c; fwdOk[j * W + i] = c > 0 ? 1 : 0;
+      fwd[j][i] = v;
     }
   }
-  const total = fwd[k * W + L];
+  const total = fwd[k][L];
   if (total === 0) return null;
-  for (let i = 0; i <= L; i++) { bwd[k * W2 + i] = noF(i, L) ? 1 : 0; bwdOk[k * W2 + i] = bwd[k * W2 + i] > 0 ? 1 : 0; }
-  for (let j = 0; j < k; j++) { bwd[j * W2 + L] = 0; bwdOk[j * W2 + L] = 0; }
+  // bwd[j][i]: ways to place blocks j..k-1 in cells [i, L).
+  const bwd: number[][] = [];
+  for (let j = 0; j <= k; j++) bwd.push(new Array<number>(L + 1).fill(0));
+  bwd[k][L] = 1;
+  for (let i = L - 1; i >= 0; i--) bwd[k][i] = line[i] !== F ? bwd[k][i + 1] : 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
     for (let i = L - 1; i >= 0; i--) {
-      let c = 0;
-      if (line[i] !== F) c += bwd[j * W2 + i + 1] * weAt(i);
+      let v = 0;
+      // Leave cell i empty.
+      if (line[i] !== F) v += bwd[j][i + 1];
+      // Start block j at cell i (block occupies [i, i+len)).
       const e = i + len;
-      if (e <= L && noE(i, e)) {
-        if (j === k - 1) c += bwd[k * W2 + e];
-        else if (e < L && line[e] !== F) c += bwd[(j + 1) * W2 + e + 1] * weAt(e);
+      if (e <= L) {
+        let ok = true;
+        for (let c = i; c < e; c++) { if (line[c] === E) { ok = false; break; } }
+        if (ok) {
+          if (e === L) v += bwd[j + 1][L];
+          else if (line[e] !== F) v += bwd[j + 1][e + 1];
+        }
       }
-      bwd[j * W2 + i] = c; bwdOk[j * W2 + i] = c > 0 ? 1 : 0;
+      bwd[j][i] = v;
     }
   }
-  const deduce = s.deduce, canEmpty = s.canEmpty, fillMark = s.fillMark;
-  for (let c = 0; c < L; c++) { deduce[c] = U; canEmpty[c] = 0; fillMark[c] = 0; }
-  fillMark[L] = 0;
-  for (let c = 0; c < L; c++) {
-    if (line[c] === F) { deduce[c] = F; continue; }
-    if (line[c] === E) { deduce[c] = E; continue; }
-    let ce = false;
-    for (let j = 0; j <= k; j++) {
-      if (fwdOk[j * W + c] && bwdOk[j * W2 + c + 1]) { ce = true; break; }
-    }
-    canEmpty[c] = ce ? 1 : 0;
-  }
+  // Placement weights per (block j, start s); accumulate cover per cell.
+  const cover = new Array<number>(L).fill(0);
+  const diff = new Array<number>(L + 1).fill(0);
   for (let j = 0; j < k; j++) {
     const len = clue[j];
-    for (let st = 0; st + len <= L; st++) {
-      if (!noE(st, st + len)) continue;
-      const left = j === 0 ? fwd[st] > 0 : st >= 1 && line[st - 1] !== F && fwd[j * W + st - 1] > 0;
-      if (!left) continue;
-      const e = st + len;
-      const right = j === k - 1 ? bwd[k * W2 + e] > 0 : e < L && line[e] !== F && bwd[(j + 1) * W2 + e + 1] > 0;
-      if (!right) continue;
-      fillMark[st]++; fillMark[e]--;
+    for (let s = 0; s + len <= L; s++) {
+      let ok = true;
+      for (let c = s; c < s + len; c++) { if (line[c] === E) { ok = false; break; } }
+      if (!ok) continue;
+      let before: number;
+      if (s === 0) before = fwd[j][0];
+      else if (line[s - 1] !== F) before = fwd[j][s - 1];
+      else continue;
+      const e = s + len;
+      let after: number;
+      if (e === L) after = bwd[j + 1][L];
+      else if (line[e] !== F) after = bwd[j + 1][e + 1];
+      else continue;
+      const w = before * after;
+      if (w === 0) continue;
+      diff[s] += w;
+      diff[s + len] -= w;
     }
   }
   let run = 0;
+  const deduced: number[] = new Array<number>(L);
   for (let c = 0; c < L; c++) {
-    run += fillMark[c];
-    const canF = run > 0, canE = canEmpty[c] === 1;
-    if (line[c] !== F && line[c] !== E) {
-      if (!canF && !canE) return null;
-      if (canF && !canE) deduce[c] = F;
-      else if (!canF && canE) deduce[c] = E;
-    }
+    run += diff[c];
+    cover[c] = run;
+    if (cover[c] >= total * (1 - 1e-9)) deduced[c] = F;
+    else if (cover[c] <= total * 1e-9) deduced[c] = E;
+    else deduced[c] = U;
   }
-  return { deduce, count: total };
+  // A known cell that the DP says is impossible means contradiction.
+  for (let c = 0; c < L; c++) {
+    if (line[c] === F && deduced[c] === E) return null;
+    if (line[c] === E && deduced[c] === F) return null;
+  }
+  return { deduced, count: total };
 }
 
-// Weighted line solve (same DP, belief weights): returns null on
-// contradiction, else {deduce, count, marg} — used only for BP marginals.
-// Zero weights are clipped to 1 in the prefix products and decided by the
-// zero-counts alone, so a forced cell never poisons a ratio to 0/0 = NaN.
-function solveLineW(line, clue, w) {
-  wLineSolves++;
-  const L = line.length, k = clue.length;
-  const s = scratch(L, k);
-  const W = L + 1, W2 = L + 2;
-  const { fwd, fwdOk, bwd, bwdOk, preE, preF } = s;
-  for (let i = 0; i < L; i++) {
-    preE[i + 1] = preE[i] + (line[i] === E ? 1 : 0);
-    preF[i + 1] = preF[i] + (line[i] === F ? 1 : 0);
+// ---------------------------------------------------------------------------
+// Component 2 — weighted line solver (beliefs / marginals)
+// Same DP, but each unknown cell carries a belief weight w (P(filled)).
+// An empty cell contributes (1-w), a filled cell w; known cells contribute
+// 1 for their fixed value and 0 for the other. Returns marginals.
+// Weights are clipped to [0.001, 0.999]; 0/0 falls back to 0.5.
+// ---------------------------------------------------------------------------
+export interface WeightedLineResult {
+  deduced: number[];
+  count: number; // total weighted count
+  marginals: number[]; // per-cell P(filled) for unknown cells (0/1 for known)
+}
+
+export function weightedLine(line: number[], clue: number[], weights: number[]): WeightedLineResult | null {
+  work.used += 1;
+  const L = line.length;
+  const k = clue.length;
+  const w: number[] = new Array<number>(L);
+  for (let c = 0; c < L; c++) {
+    if (line[c] === U) {
+      const v = weights[c];
+      w[c] = v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v;
+    } else w[c] = 0.5; // unused for known cells
   }
-  const noE = (a, b) => preE[b] - preE[a] === 0;
-  const noF = (a, b) => preF[b] - preF[a] === 0;
-  const pwF = new Float64Array(L + 1), pwE = new Float64Array(L + 1);
-  const pzF = new Int32Array(L + 1), pzE = new Int32Array(L + 1);
-  pwF[0] = 1; pwE[0] = 1;
-  for (let i = 0; i < L; i++) {
-    let wf, we;
-    if (line[i] === F) { wf = 1; we = 0; }
-    else if (line[i] === E) { wf = 0; we = 1; }
-    else if (w) { wf = w[i]; we = 1 - w[i]; }
-    else { wf = 0.5; we = 0.5; }
-    pwF[i + 1] = pwF[i] * (wf === 0 ? 1 : wf);
-    pwE[i + 1] = pwE[i] * (we === 0 ? 1 : we);
-    pzF[i + 1] = pzF[i] + (wf === 0 ? 1 : 0);
-    pzE[i + 1] = pzE[i] + (we === 0 ? 1 : 0);
+  // fillW[c]: weight contributed if cell c is filled in a placement.
+  // emptyW[c]: weight contributed if cell c is empty in a placement.
+  const fillW: number[] = new Array<number>(L);
+  const emptyW: number[] = new Array<number>(L);
+  for (let c = 0; c < L; c++) {
+    if (line[c] === F) { fillW[c] = 1; emptyW[c] = 0; }
+    else if (line[c] === E) { fillW[c] = 0; emptyW[c] = 1; }
+    else { fillW[c] = w[c]; emptyW[c] = 1 - w[c]; }
   }
-  const blockW = (a, b) => (pzF[b] - pzF[a] > 0 ? 0 : pwF[b] / pwF[a]);
-  const emptyW = (a, b) => (pzE[b] - pzE[a] > 0 ? 0 : pwE[b] / pwE[a]);
-  for (let i = 0; i <= L; i++) { fwd[i] = noF(0, i) ? emptyW(0, i) : 0; fwdOk[i] = fwd[i] > 0 ? 1 : 0; }
-  for (let j = 1; j <= k; j++) { fwd[j * W] = 0; fwdOk[j * W] = 0; }
-  const weAt = (i) => (line[i] === F ? 0 : line[i] === E ? 1 : w ? 1 - w[i] : 0.5);
+  // Prefix products of fillW, resetting to 1 after a zero (so a block
+  // containing a zero-weight cell contributes 0, and the product never
+  // underflows across a zero).
+  const pref: number[] = new Array<number>(L + 1).fill(1);
+  for (let c = 0; c < L; c++) {
+    pref[c + 1] = fillW[c] === 0 ? 0 : pref[c] * fillW[c];
+    if (fillW[c] === 0) pref[c + 1] = 0;
+  }
+  // Block fill product for [s, e): product of fillW, 0 if any cell is 0.
+  // Recompute via pref with a zero-count prefix to stay exact.
+  const zeroPref: number[] = new Array<number>(L + 1).fill(0);
+  for (let c = 0; c < L; c++) zeroPref[c + 1] = zeroPref[c] + (fillW[c] === 0 ? 1 : 0);
+  function blockProd(s: number, e: number): number {
+    if (zeroPref[e] - zeroPref[s] > 0) return 0;
+    let p = 1;
+    for (let c = s; c < e; c++) p *= fillW[c];
+    return p;
+  }
+  const fwd: number[][] = [];
+  for (let j = 0; j <= k; j++) fwd.push(new Array<number>(L + 1).fill(0));
+  fwd[0][0] = 1;
+  for (let i = 1; i <= L; i++) fwd[0][i] = fwd[0][i - 1] * emptyW[i - 1];
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
     for (let i = 1; i <= L; i++) {
-      let c = 0;
-      if (line[i - 1] !== F) c += fwd[j * W + i - 1] * weAt(i - 1);
-      const s0 = i - len;
-      if (s0 >= 0 && noE(s0, i)) {
-        const bw = blockW(s0, i);
-        if (bw > 0) {
-          if (j === 1) c += fwd[s0] * bw;
-          else if (s0 >= 1 && line[s0 - 1] !== F) c += fwd[(j - 1) * W + s0 - 1] * weAt(s0 - 1) * bw;
+      let v = fwd[j][i - 1] * emptyW[i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        const bp = blockProd(s, i);
+        if (bp > 0) {
+          if (s === 0) v += fwd[j - 1][0] * bp;
+          else v += fwd[j - 1][s - 1] * emptyW[s - 1] * bp;
         }
       }
-      fwd[j * W + i] = c; fwdOk[j * W + i] = c > 0 ? 1 : 0;
+      fwd[j][i] = v;
     }
   }
-  const total = fwd[k * W + L];
+  const total = fwd[k][L];
   if (total === 0) return null;
-  for (let i = 0; i <= L; i++) { bwd[k * W2 + i] = noF(i, L) ? emptyW(i, L) : 0; bwdOk[k * W2 + i] = bwd[k * W2 + i] > 0 ? 1 : 0; }
-  for (let j = 0; j < k; j++) { bwd[j * W2 + L] = 0; bwdOk[j * W2 + L] = 0; }
+  const bwd: number[][] = [];
+  for (let j = 0; j <= k; j++) bwd.push(new Array<number>(L + 1).fill(0));
+  bwd[k][L] = 1;
+  for (let i = L - 1; i >= 0; i--) bwd[k][i] = bwd[k][i + 1] * emptyW[i];
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
     for (let i = L - 1; i >= 0; i--) {
-      let c = 0;
-      if (line[i] !== F) c += bwd[j * W2 + i + 1] * weAt(i);
+      let v = bwd[j][i + 1] * emptyW[i];
       const e = i + len;
-      if (e <= L && noE(i, e)) {
-        const bw = blockW(i, e);
-        if (bw > 0) {
-          if (j === k - 1) c += bwd[k * W2 + e] * bw;
-          else if (e < L && line[e] !== F) c += bwd[(j + 1) * W2 + e + 1] * weAt(e) * bw;
+      if (e <= L) {
+        const bp = blockProd(i, e);
+        if (bp > 0) {
+          if (e === L) v += bwd[j + 1][L] * bp;
+          else v += bwd[j + 1][e + 1] * emptyW[e] * bp;
         }
       }
-      bwd[j * W2 + i] = c; bwdOk[j * W2 + i] = c > 0 ? 1 : 0;
+      bwd[j][i] = v;
     }
   }
-  const deduce = s.deduce, canEmpty = s.canEmpty, fillMark = s.fillMark, marg = s.marg;
-  for (let c = 0; c < L; c++) { deduce[c] = U; canEmpty[c] = 0; fillMark[c] = 0; }
-  fillMark[L] = 0;
-  for (let c = 0; c < L; c++) {
-    if (line[c] === F) { deduce[c] = F; marg[c] = 1; continue; }
-    if (line[c] === E) { deduce[c] = E; marg[c] = 0; continue; }
-    let ce = false;
-    for (let j = 0; j <= k; j++) {
-      if (fwdOk[j * W + c] && bwdOk[j * W2 + c + 1]) { ce = true; break; }
-    }
-    canEmpty[c] = ce ? 1 : 0;
-  }
+  // Marginals by direct positive-only summation over covered cells
+  // (a difference array leaves ~1e-19 residue that hides forced-empty cells).
+  const num: number[] = new Array<number>(L).fill(0);
   for (let j = 0; j < k; j++) {
     const len = clue[j];
-    for (let st = 0; st + len <= L; st++) {
-      if (!noE(st, st + len)) continue;
-      const left = j === 0 ? fwd[st] > 0 : st >= 1 && line[st - 1] !== F && fwd[j * W + st - 1] > 0;
-      if (!left) continue;
-      const e = st + len;
-      const right = j === k - 1 ? bwd[k * W2 + e] > 0 : e < L && line[e] !== F && bwd[(j + 1) * W2 + e + 1] > 0;
-      if (!right) continue;
-      fillMark[st]++; fillMark[e]--;
+    for (let s = 0; s + len <= L; s++) {
+      const bp = blockProd(s, s + len);
+      if (bp === 0) continue;
+      let before: number;
+      if (s === 0) before = fwd[j][0];
+      else before = fwd[j][s - 1] * emptyW[s - 1];
+      const e = s + len;
+      let after: number;
+      if (e === L) after = bwd[j + 1][L];
+      else after = bwd[j + 1][e + 1] * emptyW[e];
+      const wt = before * bp * after;
+      if (wt === 0) continue;
+      for (let c = s; c < s + len; c++) num[c] += wt;
     }
   }
-  let run = 0;
+  const marginals: number[] = new Array<number>(L);
+  const deduced: number[] = new Array<number>(L);
   for (let c = 0; c < L; c++) {
-    run += fillMark[c];
-    const canF = run > 0, canE = canEmpty[c] === 1;
-    if (line[c] !== F && line[c] !== E) {
-      if (!canF && !canE) return null;
-      if (canF && !canE) deduce[c] = F;
-      else if (!canF && canE) deduce[c] = E;
+    if (line[c] === F) { marginals[c] = 1; deduced[c] = F; }
+    else if (line[c] === E) { marginals[c] = 0; deduced[c] = E; }
+    else {
+      const m = num[c] / total;
+      marginals[c] = m;
+      if (m >= 1 - 1e-9) deduced[c] = F;
+      else if (m <= 1e-9) deduced[c] = E;
+      else deduced[c] = U;
     }
   }
-  for (let c = 0; c < L; c++) {
-    if (line[c] === F) { marg[c] = 1; continue; }
-    if (line[c] === E) { marg[c] = 0; continue; }
-    let fc = 0;
-    for (let j = 0; j < k; j++) {
-      const len = clue[j];
-      for (let st = Math.max(0, c - len + 1); st <= Math.min(c, L - len); st++) {
-        const e = st + len;
-        if (!noE(st, e)) continue;
-        const bw = blockW(st, e);
-        if (bw === 0) continue;
-        let left = 0, right = 0;
-        if (j === 0) left = fwd[st];
-        else if (st >= 1 && line[st - 1] !== F) left = fwd[j * W + st - 1] * weAt(st - 1);
-        if (!left) continue;
-        if (j === k - 1) right = bwd[k * W2 + e];
-        else if (e < L && line[e] !== F) right = bwd[(j + 1) * W2 + e + 1] * weAt(e);
-        if (!right) continue;
-        fc += left * bw * right;
-      }
-    }
-    marg[c] = total > 0 ? fc / total : 0;
-  }
-  return { deduce: deduce.slice(), count: total, marg: marg.slice() };
+  return { deduced, count: total, marginals };
 }
 
-// Incremental propagation: only lines dirtied by a changed cell are
-// re-solved. counts.row/col keep exact placement counts (valid until the
-// line's known cells change, which re-solves it). seeds: changed cell
-// indices (null = all lines, root call). out.bad reports the contradicted
-// line, if any. Returns 'contradiction' | 'stuck' | 'solved'.
-function propagate(p, grid, counts, seeds, out) {
-  const { width: W, height: H } = p;
-  const rq = [], cq = [];
-  let rh = 0, ch = 0;
-  const inR = new Uint8Array(H), inC = new Uint8Array(W);
-  const pushR = (y) => { if (!inR[y]) { inR[y] = 1; rq.push(y); } };
-  const pushC = (x) => { if (!inC[x]) { inC[x] = 1; cq.push(x); } };
-  if (!seeds) { for (let y = 0; y < H; y++) pushR(y); for (let x = 0; x < W; x++) pushC(x); }
-  else for (const idx of seeds) { pushR((idx / W) | 0); pushC(idx % W); }
-  const rowBuf = new Int8Array(W), colBuf = new Int8Array(H);
-  while (rh < rq.length || ch < cq.length) {
-    while (rh < rq.length) {
-      const y = rq[rh++]; inR[y] = 0;
-      for (let x = 0; x < W; x++) rowBuf[x] = grid[y * W + x];
-      const r = solveLineD(rowBuf, p.rows[y]);
-      if (!r) { if (out) out.bad = { isRow: true, idx: y }; return 'contradiction'; }
-      counts.row[y] = r.count;
-      for (let x = 0; x < W; x++) {
-        const d = r.deduce[x];
-        if (d !== U && d !== rowBuf[x]) { grid[y * W + x] = d; pushC(x); }
+// ---------------------------------------------------------------------------
+// Component 3 — incremental propagation
+// Grid + per-line placement counts; dirty-line queue; only re-solve lines
+// dirtied by a changed cell.
+// ---------------------------------------------------------------------------
+export interface SolverState {
+  puzzle: Puzzle;
+  grid: number[][]; // H rows x W cols, U/F/E
+  rowCounts: number[]; // placement count from last deduce per row (0 = unsolved yet)
+  colCounts: number[]; // placement count from last deduce per column
+}
+
+export function newState(puzzle: Puzzle): SolverState {
+  const grid: number[][] = [];
+  for (let r = 0; r < puzzle.H; r++) grid.push(new Array<number>(puzzle.W).fill(U));
+  return { puzzle, grid, rowCounts: new Array<number>(puzzle.H).fill(0), colCounts: new Array<number>(puzzle.W).fill(0) };
+}
+
+export function cloneState(s: SolverState): SolverState {
+  return {
+    puzzle: s.puzzle,
+    grid: s.grid.map(row => row.slice()),
+    rowCounts: s.rowCounts.slice(),
+    colCounts: s.colCounts.slice(),
+  };
+}
+
+export function countUnknown(s: SolverState): number {
+  let n = 0;
+  for (let r = 0; r < s.puzzle.H; r++)
+    for (let c = 0; c < s.puzzle.W; c++)
+      if (s.grid[r][c] === U) n++;
+  return n;
+}
+
+export type PropStatus = 'contradiction' | 'stuck' | 'solved';
+export interface PropResult { status: PropStatus; failedLine?: string; }
+
+export function propagate(s: SolverState, seeds?: Array<[number, number]>): PropResult {
+  const { puzzle } = s;
+  const H = puzzle.H, W = puzzle.W;
+  const dirtyR = new Array<boolean>(H).fill(false);
+  const dirtyC = new Array<boolean>(W).fill(false);
+  const queue: Array<[number, number]> = []; // [0=row, 1=col, index]
+  function markRow(r: number): void { if (!dirtyR[r]) { dirtyR[r] = true; queue.push([0, r]); } }
+  function markCol(c: number): void { if (!dirtyC[c]) { dirtyC[c] = true; queue.push([1, c]); } }
+  if (seeds && seeds.length > 0) {
+    for (const [r, c] of seeds) { markRow(r); markCol(c); }
+  } else {
+    for (let r = 0; r < H; r++) markRow(r);
+    for (let c = 0; c < W; c++) markCol(c);
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const [kind, idx] = queue[head++];
+    if (kind === 0) {
+      dirtyR[idx] = false;
+      const line = s.grid[idx].slice();
+      const res = deduceLine(line, puzzle.rows[idx]);
+      if (res === null) return { status: 'contradiction', failedLine: `row ${idx}` };
+      s.rowCounts[idx] = res.count;
+      for (let c = 0; c < W; c++) {
+        const d = res.deduced[c];
+        if (d !== U && s.grid[idx][c] === U) {
+          s.grid[idx][c] = d;
+          markCol(c);
+        }
       }
-    }
-    while (ch < cq.length) {
-      const x = cq[ch++]; inC[x] = 0;
-      for (let y = 0; y < H; y++) colBuf[y] = grid[y * W + x];
-      const r = solveLineD(colBuf, p.cols[x]);
-      if (!r) { if (out) out.bad = { isRow: false, idx: x }; return 'contradiction'; }
-      counts.col[x] = r.count;
-      for (let y = 0; y < H; y++) {
-        const d = r.deduce[y];
-        if (d !== U && d !== colBuf[y]) { grid[y * W + x] = d; pushR(y); }
+    } else {
+      dirtyC[idx] = false;
+      const line: number[] = new Array<number>(H);
+      for (let r = 0; r < H; r++) line[r] = s.grid[r][idx];
+      const res = deduceLine(line, puzzle.cols[idx]);
+      if (res === null) return { status: 'contradiction', failedLine: `col ${idx}` };
+      s.colCounts[idx] = res.count;
+      for (let r = 0; r < H; r++) {
+        const d = res.deduced[r];
+        if (d !== U && s.grid[r][idx] === U) {
+          s.grid[r][idx] = d;
+          markRow(r);
+        }
       }
     }
   }
-  for (let i = 0; i < grid.length; i++) if (grid[i] === U) return 'stuck';
-  return 'solved';
+  return { status: countUnknown(s) === 0 ? 'solved' : 'stuck' };
 }
 
-// BP beliefs (cavity-corrected, damped, warm-started from ctx messages).
-// The cavity correction stops the naive echo chamber: a line's message to a
-// cell discounts what that cell already told the line.
-const clip = (v) => Math.min(0.999, Math.max(0.001, v));
-const cavity = (m, w) => { const a = m * (1 - w), b = (1 - m) * w; return a + b > 0 ? a / (a + b) : 0.5; };
-function bpBeliefs(p, grid, ctx, rounds) {
-  const { width: W, height: H } = p;
-  const N = W * H;
-  if (!ctx.rowMsg) { ctx.rowMsg = new Float64Array(N).fill(0.5); ctx.colMsg = new Float64Array(N).fill(0.5); }
-  let rowMsg = ctx.rowMsg, colMsg = ctx.colMsg;
-  const rowBuf = new Int8Array(W), colBuf = new Int8Array(H);
-  const wRow = new Float64Array(W), wCol = new Float64Array(H);
+// ---------------------------------------------------------------------------
+// Component 4 — belief propagation (BP)
+// Cavity-corrected, damped, warm-started message passing.
+// Message store persists across BP calls within a puzzle (warm start).
+// ---------------------------------------------------------------------------
+export interface MsgStore {
+  rowMsg: number[][]; // H x W
+  colMsg: number[][]; // H x W
+}
+
+export function newMsgStore(puzzle: Puzzle): MsgStore {
+  const rowMsg: number[][] = [];
+  const colMsg: number[][] = [];
+  for (let r = 0; r < puzzle.H; r++) {
+    rowMsg.push(new Array<number>(puzzle.W).fill(0.5));
+    colMsg.push(new Array<number>(puzzle.W).fill(0.5));
+  }
+  return { rowMsg, colMsg };
+}
+
+function cavity(m: number, w: number): number {
+  const num = m * (1 - w);
+  const den = num + (1 - m) * w;
+  if (den === 0) return 0.5;
+  return num / den;
+}
+
+function clipW(v: number): number {
+  return v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v;
+}
+
+// Run `rounds` of BP on state s (grid as-is). Returns per-cell beliefs
+// (H x W) or null if any line solve contradicts. Updates msgs in place.
+export function beliefPropagation(s: SolverState, msgs: MsgStore, rounds: number): number[][] | null {
+  const { puzzle } = s;
+  const H = puzzle.H, W = puzzle.W;
   for (let round = 0; round < rounds; round++) {
-    const newRowMsg = new Float64Array(N);
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) { rowBuf[x] = grid[y * W + x]; wRow[x] = clip(colMsg[y * W + x]); }
-      const r = solveLineW(rowBuf, p.rows[y], wRow);
-      if (!r) return null;
-      for (let x = 0; x < W; x++) newRowMsg[y * W + x] = 0.5 * rowMsg[y * W + x] + 0.5 * clip(cavity(r.marg[x], wRow[x]));
+    // Row pass: weights = column messages; update row messages.
+    for (let r = 0; r < H; r++) {
+      const line = s.grid[r].slice();
+      const weights: number[] = new Array<number>(W);
+      for (let c = 0; c < W; c++) weights[c] = clipW(msgs.colMsg[r][c]);
+      const res = weightedLine(line, puzzle.rows[r], weights);
+      if (res === null) return null;
+      for (let c = 0; c < W; c++) {
+        if (line[c] !== U) continue;
+        const corrected = cavity(res.marginals[c], weights[c]);
+        msgs.rowMsg[r][c] = 0.5 * msgs.rowMsg[r][c] + 0.5 * corrected;
+      }
     }
-    const newColMsg = new Float64Array(N);
-    for (let x = 0; x < W; x++) {
-      for (let y = 0; y < H; y++) { colBuf[y] = grid[y * W + x]; wCol[y] = clip(newRowMsg[y * W + x]); }
-      const r = solveLineW(colBuf, p.cols[x], wCol);
-      if (!r) return null;
-      for (let y = 0; y < H; y++) newColMsg[y * W + x] = 0.5 * colMsg[y * W + x] + 0.5 * clip(cavity(r.marg[y], wCol[y]));
+    // Column pass: weights = fresh row messages; update column messages.
+    for (let c = 0; c < W; c++) {
+      const line: number[] = new Array<number>(H);
+      for (let r = 0; r < H; r++) line[r] = s.grid[r][c];
+      const weights: number[] = new Array<number>(H);
+      for (let r = 0; r < H; r++) weights[r] = clipW(msgs.rowMsg[r][c]);
+      const res = weightedLine(line, puzzle.cols[c], weights);
+      if (res === null) return null;
+      for (let r = 0; r < H; r++) {
+        if (line[r] !== U) continue;
+        const corrected = cavity(res.marginals[r], weights[r]);
+        msgs.colMsg[r][c] = 0.5 * msgs.colMsg[r][c] + 0.5 * corrected;
+      }
     }
-    rowMsg = newRowMsg; colMsg = newColMsg;
   }
-  ctx.rowMsg = rowMsg; ctx.colMsg = colMsg;
-  const bel = new Float64Array(N);
-  for (let i = 0; i < N; i++) {
-    if (grid[i] !== U) { bel[i] = grid[i] === F ? 1 : 0; continue; }
-    const a = rowMsg[i] * colMsg[i], b = (1 - rowMsg[i]) * (1 - colMsg[i]);
-    bel[i] = a + b > 0 ? a / (a + b) : 0.5;
-  }
-  return bel;
-}
-
-// Trial: copy the grid, set one cell, propagate from that cell's row/col.
-function trial(p, grid, counts, cell, value) {
-  const g = grid.slice();
-  g[cell] = value;
-  const c = { row: counts.row.slice(), col: counts.col.slice() };
-  const st = propagate(p, g, c, [cell]);
-  return { grid: g, counts: c, status: st };
-}
-
-// Probing: line-solve, then try every unknown cell both ways. A value that
-// contradicts is ruled out (the other is set); cells both trials agree on
-// are set. Repeats until a full pass moves nothing. Works in place on
-// state {grid, counts}; returns {status, counts}. `budget` is the remaining
-// line-solve allowance for this call.
-function probe(p, state, budget) {
-  const { width: W, height: H } = p;
-  const N = W * H;
-  const workStart = lineSolves;
-  let grid = state.grid;
-  let counts = state.counts;
-  let r = propagate(p, grid, counts, null);
-  if (r !== 'stuck') return { status: r, counts };
-  for (let moved = true; moved; ) {
-    moved = false;
-    for (let cell = 0; cell < N; cell++) {
-      if (grid[cell] !== U) continue;
-      if (lineSolves - workStart > budget) return { status: 'stuck', counts };
-      const a = trial(p, grid, counts, cell, F);
-      if (a.status === 'solved') { state.grid = a.grid; return { status: 'solved', counts: a.counts }; }
-      const b = trial(p, grid, counts, cell, E);
-      if (lineSolves - workStart > budget) return { status: 'stuck', counts };
-      if (b.status === 'solved' && a.status === 'contradiction') { state.grid = b.grid; return { status: 'solved', counts: b.counts }; }
-      if (a.status === 'contradiction' && b.status === 'contradiction') return { status: 'contradiction', counts };
-      let changed = false;
-      if (a.status === 'contradiction') { grid = b.grid; counts = b.counts; state.grid = grid; changed = true; }
-      else if (b.status === 'contradiction') { grid = a.grid; counts = a.counts; state.grid = grid; changed = true; }
+  const beliefs: number[][] = [];
+  for (let r = 0; r < H; r++) {
+    const brow: number[] = new Array<number>(W);
+    for (let c = 0; c < W; c++) {
+      const cell = s.grid[r][c];
+      if (cell === F) brow[c] = 1;
+      else if (cell === E) brow[c] = 0;
       else {
-        for (let i = 0; i < N; i++) {
-          if (grid[i] === U && a.grid[i] !== U && a.grid[i] === b.grid[i]) { grid[i] = a.grid[i]; changed = true; }
-        }
-        if (changed) {
-          r = propagate(p, grid, counts, null);
-          if (r !== 'stuck') return { status: r, counts };
+        const rm = msgs.rowMsg[r][c];
+        const cm = msgs.colMsg[r][c];
+        const num = rm * cm;
+        const den = num + (1 - rm) * (1 - cm);
+        brow[c] = den === 0 ? 0.5 : num / den;
+      }
+    }
+    beliefs.push(brow);
+  }
+  return beliefs;
+}
+
+// ---------------------------------------------------------------------------
+// Component 5 — trial, probe, branch, search
+// ---------------------------------------------------------------------------
+// trial: copy the state, set one cell, propagate seeded at that cell.
+export function trial(s: SolverState, r: number, c: number, value: number): { state: SolverState; status: PropStatus } {
+  const ns = cloneState(s);
+  ns.grid[r][c] = value;
+  const res = propagate(ns, [[r, c]]);
+  return { state: ns, status: res.status };
+}
+
+function rowUnknown(s: SolverState, r: number): number {
+  let n = 0;
+  for (let c = 0; c < s.puzzle.W; c++) if (s.grid[r][c] === U) n++;
+  return n;
+}
+function colUnknown(s: SolverState, c: number): number {
+  let n = 0;
+  for (let r = 0; r < s.puzzle.H; r++) if (s.grid[r][c] === U) n++;
+  return n;
+}
+
+// probe: propagate, then tiered trial passes until a full pass fixes nothing.
+// Modifies s in place. Returns the outcome status.
+export function probe(s: SolverState, workAllowance: number, beliefs: number[][] | null): PropStatus {
+  const startWork = work.used;
+  const first = propagate(s);
+  if (first.status !== 'stuck') return first.status;
+  const { puzzle } = s;
+  const H = puzzle.H, W = puzzle.W;
+  // Repeat passes until a full pass fixes nothing.
+  for (;;) {
+    let fixedAny = false;
+    // Tiered order: sort unknown cells by min(row/col unknown count),
+    // ties by cell index.
+    const rowU: number[] = new Array<number>(H);
+    const colU: number[] = new Array<number>(W);
+    for (let r = 0; r < H; r++) rowU[r] = rowUnknown(s, r);
+    for (let c = 0; c < W; c++) colU[c] = colUnknown(s, c);
+    const cells: Array<[number, number, number]> = []; // [key, r, c]
+    for (let r = 0; r < H; r++) {
+      for (let c = 0; c < W; c++) {
+        if (s.grid[r][c] === U) cells.push([Math.min(rowU[r], colU[c]), r, c]);
+      }
+    }
+    cells.sort((a, b) => a[0] - b[0] || (a[1] * W + a[2]) - (b[1] * W + b[2]));
+    for (const [, r, c] of cells) {
+      if (work.used - startWork > workAllowance) return 'stuck';
+      if (s.grid[r][c] !== U) continue; // fixed by an earlier cell in this pass
+      const bel = beliefs ? beliefs[r][c] : 0.5;
+      const v1 = bel >= 0.5 ? F : E;
+      const v2 = v1 === F ? E : F;
+      const t1 = trial(s, r, c, v1);
+      if (t1.status === 'solved') {
+        s.grid = t1.state.grid; s.rowCounts = t1.state.rowCounts; s.colCounts = t1.state.colCounts;
+        return 'solved';
+      }
+      if (t1.status === 'contradiction') {
+        // v1 impossible: fix v2.
+        s.grid[r][c] = v2;
+        const pr = propagate(s, [[r, c]]);
+        if (pr.status === 'contradiction') return 'contradiction';
+        if (pr.status === 'solved') return 'solved';
+        fixedAny = true;
+        continue;
+      }
+      const t2 = trial(s, r, c, v2);
+      if (t2.status === 'solved') {
+        s.grid = t2.state.grid; s.rowCounts = t2.state.rowCounts; s.colCounts = t2.state.colCounts;
+        return 'solved';
+      }
+      if (t2.status === 'contradiction') {
+        // v2 impossible: fix v1.
+        s.grid[r][c] = v1;
+        const pr = propagate(s, [[r, c]]);
+        if (pr.status === 'contradiction') return 'contradiction';
+        if (pr.status === 'solved') return 'solved';
+        fixedAny = true;
+        continue;
+      }
+      // Both stuck: fix cells the two trials agree on, then re-propagate.
+      const agreed: Array<[number, number]> = [];
+      for (let rr = 0; rr < H; rr++) {
+        for (let cc = 0; cc < W; cc++) {
+          if (s.grid[rr][cc] === U && t1.state.grid[rr][cc] !== U && t1.state.grid[rr][cc] === t2.state.grid[rr][cc]) {
+            agreed.push([rr, cc]);
+          }
         }
       }
-      if (changed) moved = true;
+      if (agreed.length > 0) {
+        for (const [rr, cc] of agreed) s.grid[rr][cc] = t1.state.grid[rr][cc];
+        const pr = propagate(s, agreed);
+        if (pr.status === 'contradiction') return 'contradiction';
+        if (pr.status === 'solved') return 'solved';
+        fixedAny = true;
+      }
     }
+    if (!fixedAny) return 'stuck';
   }
-  return { status: 'stuck', counts };
 }
 
-// Branch cell: the first unknown cell of the line with the fewest unknown
-// cells (rows scanned first, then columns; ties keep the earliest line).
-function branchCell(p, grid) {
-  const { width: W, height: H } = p;
-  let best = -1, bestCount = Infinity;
-  for (let y = 0; y < H; y++) {
-    let n = 0, first = -1;
-    for (let x = 0; x < W; x++) if (grid[y * W + x] === U) { n++; if (first < 0) first = y * W + x; }
-    if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+// branchCell: first unknown cell of the line (rows scanned first, then
+// columns) with the fewest unknown cells; ties keep the earliest line.
+export function branchCell(s: SolverState): [number, number] | null {
+  const { puzzle } = s;
+  const H = puzzle.H, W = puzzle.W;
+  let bestCount = Infinity;
+  let best: [number, number] | null = null;
+  for (let r = 0; r < H; r++) {
+    const n = rowUnknown(s, r);
+    if (n > 0 && n < bestCount) {
+      bestCount = n;
+      for (let c = 0; c < W; c++) { if (s.grid[r][c] === U) { best = [r, c]; break; } }
+    }
   }
-  for (let x = 0; x < W; x++) {
-    let n = 0, first = -1;
-    for (let y = 0; y < H; y++) if (grid[y * W + x] === U) { n++; if (first < 0) first = y * W + x; }
-    if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+  for (let c = 0; c < W; c++) {
+    const n = colUnknown(s, c);
+    if (n > 0 && n < bestCount) {
+      bestCount = n;
+      for (let r = 0; r < H; r++) { if (s.grid[r][c] === U) { best = [r, c]; break; } }
+    }
   }
   return best;
 }
 
-// Depth-first search with probing as the settle step. Returns the solved grid
-// or null. `budget` is in line-solve work units; `state.exhausted` is set
-// when the budget runs out. Depth is capped so a pathological puzzle cannot
-// overflow the stack.
-function dfsSearch(p, startGrid, budget, state) {
-  const { width: W, height: H } = p;
-  const workStart = lineSolves;
-  const MAX_DEPTH = 1500;
-  const visit = (grid, counts, depth) => {
-    if (depth > MAX_DEPTH || lineSolves - workStart > budget) { state.exhausted = true; return null; }
-    const st = { grid, counts };
-    const pr = probe(p, st, budget - (lineSolves - workStart));
-    grid = st.grid; counts = pr.counts;
-    if (lineSolves - workStart > budget) { state.exhausted = true; return null; }
-    if (pr.status === 'contradiction') return null;
-    if (pr.status === 'solved') return grid;
-    const cell = branchCell(p, grid);
-    if (cell < 0) return null;
-    for (const v of [F, E]) {
-      const g2 = grid.slice();
-      g2[cell] = v;
-      const c2 = { row: counts.row.slice(), col: counts.col.slice() };
-      const r = visit(g2, c2, depth + 1);
-      if (r) return r;
-      if (state.exhausted) return null;
+// dfsSearch: recursive DFS with probing as the settle step.
+// Returns the solved grid or null. Works on a clone; the caller's state is untouched.
+export function dfsSearch(start: SolverState, workBudget: number, beliefs: number[][] | null): number[][] | null {
+  const budgetEnd = work.used + workBudget;
+  const root = cloneState(start);
+  function dfs(s: SolverState, depth: number): number[][] | null {
+    if (work.used >= budgetEnd) return null;
+    if (depth > 1500) return null;
+    const allow = Math.min(30000, budgetEnd - work.used);
+    const st = probe(s, allow, beliefs);
+    if (st === 'contradiction') return null;
+    if (st === 'solved') return s.grid;
+    if (work.used >= budgetEnd) return null;
+    const bc = branchCell(s);
+    if (bc === null) return null;
+    const [r, c] = bc;
+    const bel = beliefs ? beliefs[r][c] : 0.5;
+    const v1 = bel >= 0.5 ? F : E;
+    const v2 = v1 === F ? E : F;
+    for (const v of [v1, v2]) {
+      if (work.used >= budgetEnd) return null;
+      const t = trial(s, r, c, v);
+      if (t.status === 'contradiction') continue;
+      if (t.status === 'solved') return t.state.grid;
+      const got = dfs(t.state, depth + 1);
+      if (got !== null) return got;
     }
     return null;
-  };
-  const counts = { row: new Float64Array(H), col: new Float64Array(W) };
-  return visit(startGrid.slice(), counts, 0);
+  }
+  return dfs(root, 0);
 }
 
-function verify(p, grid) {
-  const clueOf = (cells) => {
-    const out = []; let run = 0;
-    for (const c of cells) { if (c === F) run++; else if (run) { out.push(run); run = 0; } }
-    if (run) out.push(run);
-    return out;
-  };
-  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
-  for (let y = 0; y < p.height; y++) {
-    const row = []; for (let x = 0; x < p.width; x++) row.push(grid[y * p.width + x]);
-    if (!same(clueOf(row), p.rows[y])) return false;
+// ---------------------------------------------------------------------------
+// Component 6 — verify + output
+// ---------------------------------------------------------------------------
+export function verifyGrid(puzzle: Puzzle, grid: number[][]): boolean {
+  // Recompute each row/column clue from the grid and compare.
+  for (let r = 0; r < puzzle.H; r++) {
+    const runs: number[] = [];
+    let n = 0;
+    for (let c = 0; c < puzzle.W; c++) {
+      if (grid[r][c] === F) n++;
+      else if (n > 0) { runs.push(n); n = 0; }
+    }
+    if (n > 0) runs.push(n);
+    const want = puzzle.rows[r];
+    if (runs.length !== want.length || !runs.every((v, i) => v === want[i])) return false;
   }
-  for (let x = 0; x < p.width; x++) {
-    const col = []; for (let y = 0; y < p.height; y++) col.push(grid[y * p.width + x]);
-    if (!same(clueOf(col), p.cols[x])) return false;
+  for (let c = 0; c < puzzle.W; c++) {
+    const runs: number[] = [];
+    let n = 0;
+    for (let r = 0; r < puzzle.H; r++) {
+      if (grid[r][c] === F) n++;
+      else if (n > 0) { runs.push(n); n = 0; }
+    }
+    if (n > 0) runs.push(n);
+    const want = puzzle.cols[c];
+    if (runs.length !== want.length || !runs.every((v, i) => v === want[i])) return false;
   }
   return true;
 }
 
-function gridToText(p, grid) {
-  const { width: W, height: H } = p;
-  const lines = [];
-  for (let y = 0; y < H; y++) {
-    let row = '';
-    for (let x = 0; x < W; x++) row += grid[y * W + x] === F ? '#' : '.';
-    lines.push(row);
-  }
-  return lines.join('\n') + '\n';
+export function gridToText(grid: number[][]): string {
+  return grid.map(row => row.map(v => (v === F ? '#' : '.')).join('')).join('\n') + '\n';
 }
 
-// Hybrid solver for one puzzle.
-// Phase A: BP decimation to the end (snapshots at batches 5/10/20/30).
-// Phase B: on contradiction, DFS search from snapshots (K-ladder 10/20/5/30).
-// Phase C: fallback grid (current cells, unknowns emptied) — always
-// format-valid, so the instance is answered whatever happens.
-function solvePuzzle(p) {
-  const { width: W, height: H } = p;
-  const N = W * H;
-  const BATCH = 40;
-  const CERT = 0.99;
-  const grid = new Int8Array(N);
-  const decided = new Int8Array(N);
-  const counts = { row: new Float64Array(H), col: new Float64Array(W) };
-  const ctx = { rowMsg: null, colMsg: null, bpCalls: 0 };
-  const snapshots = {};
-  const SNAP_AT = [5, 10, 15, 20, 30];
-  let seeds = null, batches = 0, bpCalls = 0;
-  let status = 'stuck';
-  while (batches < 300 && bpCalls < 150 && workTotal() < GLOBAL_WORK_CAP) {
-    const st = propagate(p, grid, counts, seeds);
-    seeds = null;
-    if (st !== 'stuck') { status = st; break; }
-    const bel = bpBeliefs(p, grid, ctx, bpCalls === 0 ? 25 : 5);
-    bpCalls++;
-    if (!bel) { status = 'contradiction'; break; }
-    const cands = [];
-    for (let i = 0; i < N; i++) {
-      if (grid[i] !== U) continue;
-      cands.push({ idx: i, val: bel[i] >= 0.5 ? F : E, cert: Math.abs(bel[i] - 0.5) + 0.5 });
+// ---------------------------------------------------------------------------
+// Solver driver (one puzzle) — Phase A (BP decimation), Phase B (snapshot
+// search), Phase C (fallback). Spec-faithful: NO per-puzzle cap, NO trial cap.
+// ---------------------------------------------------------------------------
+export const GLOBAL_WORK_CAP = 700000;
+export const PHASE_B_TOTAL_CAP = 300000;
+export const PHASE_B_PER_K = 100000;
+export const LADDER = [10, 20, 30, 15, 5];
+
+export function solvePuzzle(puzzle: Puzzle, reserve: number): number[][] {
+  const state = newState(puzzle);
+  const msgs = newMsgStore(puzzle);
+  const snapshots = new Map<number, SolverState>();
+  let batches = 0;
+  let bpCalls = 0;
+  let seeds: Array<[number, number]> | undefined = undefined;
+  let phaseAContradiction = false;
+  // Phase A — BP decimation.
+  while (batches < 300 && bpCalls < 150 && work.used < GLOBAL_WORK_CAP) {
+    const pr = propagate(state, seeds);
+    if (pr.status === 'contradiction') { phaseAContradiction = true; break; }
+    if (pr.status === 'solved') {
+      if (verifyGrid(puzzle, state.grid)) return state.grid;
+      break;
     }
-    if (!cands.length) { status = 'stuck'; break; }
-    cands.sort((a, b) => b.cert - a.cert || a.idx - b.idx);
-    let batch = cands.filter((c) => c.cert >= CERT).slice(0, BATCH);
-    if (!batch.length) batch = cands.slice(0, 1);
-    for (const c of batch) { grid[c.idx] = c.val; decided[c.idx] = c.val; }
+    // Stuck: run BP.
+    bpCalls++;
+    const rounds = bpCalls === 1 ? 25 : 5;
+    const beliefs = beliefPropagation(state, msgs, rounds);
+    if (beliefs === null) { phaseAContradiction = true; break; }
+    // Collect unknown cells with certainty = |belief - 0.5| + 0.5.
+    const { puzzle: pz } = state;
+    const cands: Array<{ r: number; c: number; cert: number; bel: number }> = [];
+    for (let r = 0; r < pz.H; r++) {
+      for (let c = 0; c < pz.W; c++) {
+        if (state.grid[r][c] === U) {
+          const bel = beliefs[r][c];
+          cands.push({ r, c, cert: Math.abs(bel - 0.5) + 0.5, bel });
+        }
+      }
+    }
+    if (cands.length === 0) break;
+    cands.sort((a, b) => b.cert - a.cert || (a.r * pz.W + a.c) - (b.r * pz.W + b.c));
+    const batch: Array<[number, number]> = [];
+    for (const cand of cands) {
+      if (batch.length >= 40) break;
+      if (cand.cert >= 0.99) batch.push([cand.r, cand.c]);
+    }
+    if (batch.length === 0) batch.push([cands[0].r, cands[0].c]);
+    for (const [r, c] of batch) {
+      state.grid[r][c] = beliefs[r][c] >= 0.5 ? F : E;
+    }
+    seeds = batch;
     batches++;
-    if (SNAP_AT.includes(batches)) snapshots[batches] = decided.slice();
-    seeds = batch.map((c) => c.idx);
+    if (batches === 5 || batches === 10 || batches === 15 || batches === 20 || batches === 30) {
+      snapshots.set(batches, cloneState(state));
+    }
   }
-  if (status === 'solved' && verify(p, grid)) return grid;
-  // Phase B: search from snapshots. Each K gets its own work budget (an
-  // exhausted K must not starve the next one: a larger K means a smaller
-  // search tree, so it can succeed where a smaller K ran out of budget).
-  // Total Phase-B work is capped so later puzzles keep their share.
-  const order = [10, 20, 30, 15, 5];
-  const PHASE_B_CAP = 300000;
+  void phaseAContradiction;
+  // Phase A may have solved (and verified) above; if the state is solved now, return it.
+  if (countUnknown(state) === 0 && verifyGrid(puzzle, state.grid)) return state.grid;
+  // Phase B — search from snapshots, ladder order.
   let phaseBWork = 0;
-  for (const K of order) {
-    if (!snapshots[K]) continue;
-    if (phaseBWork >= PHASE_B_CAP) break;
-    const remaining = GLOBAL_WORK_CAP - workTotal();
-    if (remaining < 120000) break; // keep a reserve for later puzzles
-    const budget = Math.min(100000, PHASE_B_CAP - phaseBWork, Math.floor(remaining / 2));
+  for (const K of LADDER) {
+    const snap = snapshots.get(K);
+    if (!snap) continue;
+    const remaining = GLOBAL_WORK_CAP - work.used;
+    const budget = Math.min(PHASE_B_PER_K, PHASE_B_TOTAL_CAP - phaseBWork, remaining - reserve);
     if (budget < 20000) break;
-    const state = { exhausted: false };
-    const before = lineSolves;
-    const res = dfsSearch(p, snapshots[K], budget, state);
-    phaseBWork += (lineSolves - before);
-    if (res && verify(p, res)) return res;
-    // Unsat (not exhausted) or exhausted: try the next K in the ladder.
+    const freshMsgs = newMsgStore(puzzle);
+    const beliefs = beliefPropagation(snap, freshMsgs, 5);
+    if (beliefs === null) continue;
+    const before = work.used;
+    const got = dfsSearch(snap, budget, beliefs);
+    phaseBWork += work.used - before;
+    if (got !== null && verifyGrid(puzzle, got)) return got;
   }
-  // Phase C: fallback — decided/propagated cells kept, unknowns emptied.
-  const fallback = new Int8Array(N);
-  for (let i = 0; i < N; i++) fallback[i] = grid[i] !== U ? grid[i] : E;
-  return fallback;
+  // Phase C — fallback: current grid with unknowns emptied.
+  const out: number[][] = state.grid.map(row => row.map(v => (v === F ? F : E)));
+  return out;
 }
 
-// ---- entrypoint: solve every instance in /input, write /output ----
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const ids = readdirSync(I).sort();
-const puzzles = [];
-for (const id of ids) {
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+export function main(): void {
+  const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+  resetWork();
+  const ids = fs.readdirSync(inputDir).filter(d => {
+    try { return fs.statSync(path.join(inputDir, d)).isDirectory(); } catch { return false; }
+  });
+  const puzzles: Puzzle[] = [];
+  for (const id of ids) {
+    try { puzzles.push(parsePuzzleFile(id, path.join(inputDir, id, 'puzzle.txt'))); } catch { /* skip unreadable */ }
+  }
+  puzzles.sort((a, b) => (a.W * a.H - b.W * b.H) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const n = puzzles.length;
+  for (let pi = 0; pi < n; pi++) {
+    const puzzle = puzzles[pi];
+    const reserve = 30000 * (n - 1 - pi);
+    const grid = solvePuzzle(puzzle, reserve);
+    const outDir = path.join(outputDir, puzzle.id);
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'solution.txt'), gridToText(grid), 'utf8');
+  }
+}
+
+// Run the entrypoint only when executed directly (node main.ts), not when
+// imported by a test harness.
+import { fileURLToPath } from 'node:url';
+const __isMain = (() => {
   try {
-    const text = readFileSync(join(I, id, 'puzzle.txt'), 'utf8');
-    const p = parsePuzzle(text);
-    puzzles.push({ id, p });
-  } catch { /* not an instance directory; skip */ }
-}
-// Smallest first: they solve in milliseconds and leave the work budget for
-// the big ones, where it matters.
-puzzles.sort((a, b) => (a.p.width * a.p.height - b.p.width * b.p.height) || (a.id < b.id ? -1 : 1));
-for (const { id, p } of puzzles) {
-  const grid = solvePuzzle(p);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), gridToText(p, grid));
-}
+    return !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch { return false; }
+})();
+if (__isMain) main();
